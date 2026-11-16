@@ -1,6 +1,6 @@
 from django.contrib import admin
 
-from .models import OrganizationSubscription, SubscriptionPlan
+from .models import OrganizationSubscription, PaymentIntent, SubscriptionPlan
 
 
 @admin.register(SubscriptionPlan)
@@ -31,3 +31,19 @@ class OrganizationSubscriptionAdmin(admin.ModelAdmin):
     list_filter = ("status", "plan")
     search_fields = ("organization__name", "plan__name")
     readonly_fields = ("started_at", "updated_at")
+
+
+@admin.register(PaymentIntent)
+class PaymentIntentAdmin(admin.ModelAdmin):
+    list_display = (
+        "organization",
+        "plan",
+        "amount_minor",
+        "currency",
+        "status",
+        "provider_reference",
+        "created_at",
+    )
+    list_filter = ("status", "currency", "plan")
+    search_fields = ("organization__name", "plan__name", "provider_reference")
+    readonly_fields = ("created_at", "updated_at", "completed_at")

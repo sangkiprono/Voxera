@@ -8,6 +8,37 @@ export interface User {
   last_name: string;
   email_verified: boolean;
   mfa_enrolled: boolean;
+  is_support_agent: boolean;
+}
+
+export interface SupportCaseUpdate {
+  id: number;
+  author_name: string;
+  message: string;
+  is_internal: boolean;
+  created_at: string;
+}
+
+export interface SupportCase {
+  id: number;
+  case_number: string;
+  requester: number;
+  requester_name: string;
+  organization: number | null;
+  organization_name: string | null;
+  category: "account" | "organization" | "billing" | "security" | "privacy" | "election" | "technical" | "other";
+  severity: "low" | "normal" | "high" | "urgent";
+  status: "open" | "in_progress" | "waiting_on_customer" | "escalated" | "closed";
+  subject: string;
+  description: string;
+  assigned_to: number | null;
+  assigned_to_name: string | null;
+  closure_reason: string;
+  updates: SupportCaseUpdate[];
+  can_manage: boolean;
+  created_at: string;
+  updated_at: string;
+  closed_at: string | null;
 }
 
 export interface PollOption {
@@ -46,6 +77,13 @@ export interface PollResults {
   }>;
 }
 
+export interface GuestResponseIntent {
+  activity_type: "poll" | "survey";
+  activity_id: number;
+  token: string;
+  expires_at: string;
+}
+
 export interface ActivityComment {
   id: number;
   body: string;
@@ -77,11 +115,19 @@ export interface Organization {
   name: string;
   slug: string;
   description: string;
-  status: "pending" | "approved" | "rejected";
+  submission_reference: string;
+  organization_type: string;
+  sector: string;
+  website: string;
+  country: string;
+  public_contact_email: string;
+  status: "pending" | "needs_info" | "approved" | "rejected";
   review_reason: string;
   reviewed_at: string | null;
+  created_by: number;
   role: string;
   member_count: number;
+  can_review: boolean;
   created_at: string;
 }
 
@@ -163,6 +209,14 @@ export interface ElectionCandidate {
   nominated_at: string;
 }
 
+export interface ElectionBallot {
+  id: number;
+  election: number;
+  candidate: number;
+  candidate_name: string;
+  cast_at: string;
+}
+
 export interface Election {
   id: number;
   organization: number;
@@ -176,6 +230,9 @@ export interface Election {
   nominations_closed_at: string | null;
   eligible_voter_count: number;
   is_eligible: boolean;
+  has_voted: boolean;
+  voted_candidate_id: number | null;
+  can_vote: boolean;
   candidates: ElectionCandidate[];
 }
 
@@ -319,6 +376,33 @@ async function downloadCsv(path: string, filename: string): Promise<void> {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+export interface SubscriptionPlan {
+  id: number;
+  code: string;
+  name: string;
+  monthly_price_minor: number | null;
+  currency: string;
+  max_members: number | null;
+  max_active_polls: number | null;
+  max_active_surveys: number | null;
+  is_active: boolean;
+}
+
+export interface PaymentIntent {
+  id: number;
+  plan: number;
+  plan_name: string;
+  plan_code: string;
+  amount_minor: number;
+  currency: string;
+  amount_display: string | null;
+  status: "pending" | "completed" | "failed" | "cancelled";
+  provider_reference: string;
+  created_at: string;
+  updated_at: string;
+  completed_at: string | null;
+}
+
 export const api = {
   async register(payload: {
     email: string;
@@ -409,6 +493,47 @@ export const api = {
     return request<{ unread_count: number }>("/notifications/unread-count/");
   },
 
+  supportCases() {
+    return request<SupportCase[]>("/support/cases/");
+  },
+
+  createSupportCase(payload: {
+    organization: number | null;
+    category: SupportCase["category"];
+    severity: SupportCase["severity"];
+    subject: string;
+    description: string;
+  }) {
+    return request<SupportCase>("/support/cases/", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  updateSupportCase(
+    caseId: number,
+    payload: {
+      status?: SupportCase["status"];
+      severity?: SupportCase["severity"];
+      assigned_to?: number | null;
+      closure_reason?: string;
+      public_update?: string;
+      internal_note?: string;
+    },
+  ) {
+    return request<SupportCase>(`/support/cases/${caseId}/`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  replyToSupportCase(caseId: number, message: string) {
+    return request<SupportCase>(`/support/cases/${caseId}/reply/`, {
+      method: "POST",
+      body: JSON.stringify({ message }),
+    });
+  },
+
   markNotificationRead(notificationId: number) {
     return request<Notification>(`/notifications/${notificationId}/read/`, {
       method: "POST",
@@ -453,6 +578,23 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ option_id: optionId }),
     });
+  },
+
+  createPollGuestDraft(pollId: number, optionId: number) {
+    return request<{ token: string; expires_at: string }>(
+      `/polls/${pollId}/guest-drafts/`,
+      {
+        method: "POST",
+        body: JSON.stringify({ option_id: optionId }),
+      },
+    );
+  },
+
+  completePollGuestDraft(pollId: number, token: string) {
+    return request<{ detail: string }>(
+      `/polls/${pollId}/guest-drafts/complete/`,
+      { method: "POST", body: JSON.stringify({ token }) },
+    );
   },
 
   results(pollId: number) {
@@ -506,8 +648,42 @@ export const api = {
     name: string;
     slug: string;
     description: string;
+    organization_type: string;
+    sector: string;
+    website: string;
+    country: string;
+    public_contact_email: string;
   }) {
     return request<Organization>("/organizations/", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  resubmitOrganization(
+    slug: string,
+    payload: {
+      name: string;
+      slug: string;
+      description: string;
+      organization_type: string;
+      sector: string;
+      website: string;
+      country: string;
+      public_contact_email: string;
+    },
+  ) {
+    return request<Organization>(`/organizations/${slug}/resubmit/`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  reviewOrganization(
+    slug: string,
+    payload: { status: "approved" | "needs_info" | "rejected"; reason: string },
+  ) {
+    return request<Organization>(`/organizations/${slug}/review/`, {
       method: "POST",
       body: JSON.stringify(payload),
     });
@@ -601,6 +777,13 @@ export const api = {
     });
   },
 
+  castElectionBallot(electionId: number, candidateId: number) {
+    return request<ElectionBallot>(`/elections/${electionId}/ballots/`, {
+      method: "POST",
+      body: JSON.stringify({ candidate_id: candidateId }),
+    });
+  },
+
   addMember(slug: string, email: string, role: string) {
     return request<OrganizationMember>(`/organizations/${slug}/members/`, {
       method: "POST",
@@ -641,6 +824,26 @@ export const api = {
     });
   },
 
+  createSurveyGuestDraft(
+    surveyId: number,
+    answers: Array<Record<string, number | string | number[]>>,
+  ) {
+    return request<{ token: string; expires_at: string }>(
+      `/surveys/${surveyId}/guest-drafts/`,
+      {
+        method: "POST",
+        body: JSON.stringify({ answers }),
+      },
+    );
+  },
+
+  completeSurveyGuestDraft(surveyId: number, token: string) {
+    return request<{ detail: string }>(
+      `/surveys/${surveyId}/guest-drafts/complete/`,
+      { method: "POST", body: JSON.stringify({ token }) },
+    );
+  },
+
   surveyReport(surveyId: number) {
     return request<SurveyReport>(`/surveys/${surveyId}/report/`);
   },
@@ -649,6 +852,46 @@ export const api = {
     return downloadCsv(
       `/surveys/${surveyId}/export-report/`,
       `survey-${surveyId}-report.csv`,
+    );
+  },
+
+  subscriptionPlans() {
+    return request<SubscriptionPlan[]>("/subscriptions/plans/");
+  },
+
+  createCheckout(slug: string, planId: number) {
+    return request<PaymentIntent>(
+      `/subscriptions/organizations/${slug}/payment-intents/`,
+      {
+        method: "POST",
+        body: JSON.stringify({ plan_id: planId }),
+      },
+    );
+  },
+
+  listPaymentIntents(slug: string) {
+    return request<PaymentIntent[]>(
+      `/subscriptions/organizations/${slug}/payment-intents/`,
+    );
+  },
+
+  getPaymentIntent(slug: string, intentId: number) {
+    return request<PaymentIntent>(
+      `/subscriptions/organizations/${slug}/payment-intents/${intentId}/`,
+    );
+  },
+
+  cancelPaymentIntent(slug: string, intentId: number) {
+    return request<PaymentIntent>(
+      `/subscriptions/organizations/${slug}/payment-intents/${intentId}/cancel/`,
+      { method: "POST" },
+    );
+  },
+
+  checkoutByPlanCode(slug: string, planCode: string) {
+    return request<PaymentIntent>(
+      `/subscriptions/organizations/${slug}/payment-intents/plans/${planCode}/checkout/`,
+      { method: "POST" },
     );
   },
 };

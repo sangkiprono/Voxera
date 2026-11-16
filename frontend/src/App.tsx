@@ -3,11 +3,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
   type Election,
+  type GuestResponseIntent,
   type OrganizationAnalytics,
   type OrganizationInvitation,
   type Organization,
   type OrganizationMember,
   type OrganizationSubscriptionStatus,
+  type PaymentIntent,
+  type SubscriptionPlan,
   type Notification,
   type Poll,
   type PollResults,
@@ -15,9 +18,47 @@ import {
   type User,
 } from "./api";
 import ActivityComments from "./ActivityComments";
+import SupportCenter from "./SupportCenter";
 import SurveyBoard from "./SurveyBoard";
 
-type View = "discover" | "mine" | "surveys" | "my-surveys" | "workspaces";
+type View = "discover" | "mine" | "surveys" | "my-surveys" | "workspaces" | "support";
+
+const GUEST_RESPONSE_INTENT_KEY = "voxera-guest-response-intent";
+
+function readGuestResponseIntent(): GuestResponseIntent | null {
+  const stored = localStorage.getItem(GUEST_RESPONSE_INTENT_KEY);
+  if (!stored) return null;
+  try {
+    const value: unknown = JSON.parse(stored);
+    if (
+      typeof value === "object" &&
+      value !== null &&
+      "activity_type" in value &&
+      (value.activity_type === "poll" || value.activity_type === "survey") &&
+      "activity_id" in value &&
+      typeof value.activity_id === "number" &&
+      Number.isSafeInteger(value.activity_id) &&
+      "token" in value &&
+      typeof value.token === "string" &&
+      "expires_at" in value &&
+      typeof value.expires_at === "string" &&
+      Number.isFinite(Date.parse(value.expires_at)) &&
+      Date.parse(value.expires_at) > Date.now()
+    ) {
+      return {
+        activity_type: value.activity_type,
+        activity_id: value.activity_id,
+        token: value.token,
+        expires_at: value.expires_at,
+      };
+    }
+  } catch {
+    localStorage.removeItem(GUEST_RESPONSE_INTENT_KEY);
+    return null;
+  }
+  localStorage.removeItem(GUEST_RESPONSE_INTENT_KEY);
+  return null;
+}
 
 function initials(user: User) {
   return `${user.first_name[0] ?? user.email[0]}${user.last_name[0] ?? ""}`.toUpperCase();
@@ -38,6 +79,10 @@ function App() {
   const [authOpen, setAuthOpen] = useState(false);
   const [registering, setRegistering] = useState(false);
   const [authChallengeId, setAuthChallengeId] = useState<string | null>(null);
+  const [pendingGuestIntent, setPendingGuestIntent] = useState<GuestResponseIntent | null>(
+    readGuestResponseIntent,
+  );
+  const attemptedGuestIntent = useRef<string | null>(null);
   const [invitationToken, setInvitationToken] = useState<string | null>(() =>
     new URLSearchParams(window.location.search).get("accept_invite"),
   );
@@ -50,11 +95,17 @@ function App() {
   const [recoveryCodes, setRecoveryCodes] = useState<string[] | null>(null);
   const [pollFormOpen, setPollFormOpen] = useState(false);
   const [organizationFormOpen, setOrganizationFormOpen] = useState(false);
+  const [organizationFormApplication, setOrganizationFormApplication] = useState<Organization | null>(null);
+  const [organizationReviewReasons, setOrganizationReviewReasons] = useState<Record<number, string>>({});
   const [activeOrganization, setActiveOrganization] = useState<Organization | null>(null);
   const [organizationMembers, setOrganizationMembers] = useState<OrganizationMember[]>([]);
   const [organizationInvitations, setOrganizationInvitations] = useState<OrganizationInvitation[]>([]);
   const [organizationAnalytics, setOrganizationAnalytics] = useState<OrganizationAnalytics | null>(null);
   const [organizationSubscription, setOrganizationSubscription] = useState<OrganizationSubscriptionStatus | null>(null);
+  const [subscriptionPlans, setSubscriptionPlans] = useState<SubscriptionPlan[]>([]);
+  const [paymentIntents, setPaymentIntents] = useState<PaymentIntent[]>([]);
+  const [checkoutIntent, setCheckoutIntent] = useState<PaymentIntent | null>(null);
+  const [checkoutLoading, setCheckoutLoading] = useState(false);
   const [organizationElections, setOrganizationElections] = useState<Election[]>([]);
   const [notifications, setNotifications] = useState<Notification[]>([]);
   const [unreadNotifications, setUnreadNotifications] = useState(0);
@@ -63,6 +114,7 @@ function App() {
   const [expandedPoll, setExpandedPoll] = useState<number | null>(null);
   const [expandedCommentPoll, setExpandedCommentPoll] = useState<number | null>(null);
   const [choices, setChoices] = useState<Record<number, number>>({});
+  const [electionChoices, setElectionChoices] = useState<Record<number, number>>({});
   const [sharedPollId, setSharedPollId] = useState<number | null>(() => {
     const pollId = Number(new URLSearchParams(window.location.search).get("poll"));
     return Number.isSafeInteger(pollId) && pollId > 0 ? pollId : null;
@@ -128,6 +180,56 @@ function App() {
       setLoading(false);
     }
   }, [authRestored, user]);
+
+  const completeGuestResponse = useCallback(
+    async (intent: GuestResponseIntent) => {
+      setBusy(true);
+      setError("");
+      try {
+        if (intent.activity_type === "poll") {
+          await api.completePollGuestDraft(intent.activity_id, intent.token);
+        } else {
+          await api.completeSurveyGuestDraft(intent.activity_id, intent.token);
+        }
+        localStorage.removeItem(GUEST_RESPONSE_INTENT_KEY);
+        setPendingGuestIntent(null);
+        setView(intent.activity_type === "poll" ? "discover" : "surveys");
+        setNotice("Your account-linked response has been recorded.");
+        await loadData();
+        if (intent.activity_type === "poll") {
+          const pollResult = await api.results(intent.activity_id);
+          setResults((current) => ({
+            ...current,
+            [intent.activity_id]: pollResult,
+          }));
+          setExpandedPoll(intent.activity_id);
+        }
+      } catch (requestError) {
+        setError(
+          requestError instanceof Error
+            ? requestError.message
+            : "Could not complete your saved response.",
+        );
+      } finally {
+        setBusy(false);
+      }
+    },
+    [loadData],
+  );
+
+  useEffect(() => {
+    if (
+      !authRestored ||
+      !pendingGuestIntent ||
+      !user?.email_verified ||
+      !user.mfa_enrolled ||
+      attemptedGuestIntent.current === pendingGuestIntent.token
+    ) {
+      return;
+    }
+    attemptedGuestIntent.current = pendingGuestIntent.token;
+    void completeGuestResponse(pendingGuestIntent);
+  }, [authRestored, completeGuestResponse, pendingGuestIntent, user]);
 
   useEffect(() => {
     if (invitationToken && authRestored && !user) {
@@ -433,22 +535,31 @@ function App() {
     event.preventDefault();
     const formData = new FormData(event.currentTarget);
     const name = String(formData.get("name")).trim();
-    const slug = name
+    const slug = organizationFormApplication?.slug ?? name
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, "-")
       .replace(/^-|-$/g, "");
+    const payload = {
+      name,
+      slug,
+      description: String(formData.get("description")).trim(),
+      organization_type: String(formData.get("organization_type")).trim(),
+      sector: String(formData.get("sector")).trim(),
+      website: String(formData.get("website")).trim(),
+      country: String(formData.get("country")).trim(),
+      public_contact_email: String(formData.get("public_contact_email")).trim(),
+    };
     setBusy(true);
     setError("");
     try {
-      const application = await api.createOrganization({
-        name,
-        slug,
-        description: String(formData.get("description")).trim(),
-      });
+      const application = organizationFormApplication
+        ? await api.resubmitOrganization(organizationFormApplication.slug, payload)
+        : await api.createOrganization(payload);
       setOrganizationFormOpen(false);
+      setOrganizationFormApplication(null);
       setNotice(
         application.status === "pending"
-          ? "Your workspace request was submitted for review."
+          ? `Your workspace request was submitted for review. Reference: ${application.submission_reference}.`
           : "Your workspace is ready.",
       );
       await loadData();
@@ -463,26 +574,66 @@ function App() {
     }
   }
 
+  async function reviewOrganization(
+    organization: Organization,
+    status: "approved" | "needs_info" | "rejected",
+  ) {
+    const reason = organizationReviewReasons[organization.id]?.trim() ?? "";
+    if (!reason) {
+      setError("Add a review note before updating this application.");
+      return;
+    }
+    setBusy(true);
+    setError("");
+    try {
+      await api.reviewOrganization(organization.slug, { status, reason });
+      setOrganizationReviewReasons((current) => {
+        const next = { ...current };
+        delete next[organization.id];
+        return next;
+      });
+      setNotice(
+        status === "approved"
+          ? `${organization.name} was approved.`
+          : status === "needs_info"
+            ? `More information was requested for ${organization.name}.`
+            : `${organization.name} was not approved.`,
+      );
+      await loadData();
+    } catch (reviewError) {
+      setError(
+        reviewError instanceof Error
+          ? reviewError.message
+          : "Could not update the organization request.",
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function openOrganization(organization: Organization) {
     setError("");
     setBusy(true);
     try {
       const canViewAnalytics = ["owner", "admin"].includes(organization.role);
-      const [members, analytics, subscription, elections, invitations] = await Promise.all([
-        api.members(organization.slug),
-        canViewAnalytics
-          ? api.organizationAnalytics(organization.slug)
-          : Promise.resolve(null),
-        canViewAnalytics
-          ? api.organizationSubscription(organization.slug)
-          : Promise.resolve(null),
-        api.elections(),
-        canViewAnalytics ? api.invitations(organization.slug) : Promise.resolve([]),
-      ]);
+      const [members, analytics, subscription, elections, invitations, plans] =
+        await Promise.all([
+          api.members(organization.slug),
+          canViewAnalytics
+            ? api.organizationAnalytics(organization.slug)
+            : Promise.resolve(null),
+          canViewAnalytics
+            ? api.organizationSubscription(organization.slug)
+            : Promise.resolve(null),
+          api.elections(),
+          canViewAnalytics ? api.invitations(organization.slug) : Promise.resolve([]),
+          canViewAnalytics ? api.subscriptionPlans() : Promise.resolve([]),
+        ]);
       setOrganizationMembers(members);
       setOrganizationInvitations(invitations);
       setOrganizationAnalytics(analytics);
       setOrganizationSubscription(subscription);
+      setSubscriptionPlans(plans);
       setOrganizationElections(
         elections.filter((election) => election.organization === organization.id),
       );
@@ -493,6 +644,75 @@ function App() {
       );
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function createSubscriptionCheckout(planId: number) {
+    if (!activeOrganization) return;
+    setCheckoutLoading(true);
+    setError("");
+    try {
+      const intent = await api.createCheckout(
+        activeOrganization.slug,
+        planId,
+      );
+      setCheckoutIntent(intent);
+      setPaymentIntents((current) => [intent, ...current]);
+      setNotice(`Checkout created for ${intent.amount_display}.`);
+    } catch (requestError) {
+      setError(
+        requestError instanceof Error
+          ? requestError.message
+          : "Could not create checkout.",
+      );
+    } finally {
+      setCheckoutLoading(false);
+    }
+  }
+
+  async function cancelSubscriptionPaymentIntent(intentId: number) {
+    if (!activeOrganization) return;
+    setCheckoutLoading(true);
+    setError("");
+    try {
+      const intent = await api.cancelPaymentIntent(
+        activeOrganization.slug,
+        intentId,
+      );
+      setPaymentIntents((current) =>
+        current.map((item) => (item.id === intentId ? intent : item)),
+      );
+      if (checkoutIntent?.id === intentId) {
+        setCheckoutIntent(intent);
+      }
+      setNotice("Payment intent cancelled.");
+    } catch (requestError) {
+      setError(
+        requestError instanceof Error
+          ? requestError.message
+          : "Could not cancel payment intent.",
+      );
+    } finally {
+      setCheckoutLoading(false);
+    }
+  }
+
+  async function refreshSubscriptionStatus() {
+    if (!activeOrganization) return;
+    try {
+      const subscription = await api.organizationSubscription(
+        activeOrganization.slug,
+      );
+      setOrganizationSubscription(subscription);
+      const intents = await api.listPaymentIntents(activeOrganization.slug);
+      setPaymentIntents(intents);
+      setNotice("Subscription status refreshed.");
+    } catch (requestError) {
+      setError(
+        requestError instanceof Error
+          ? requestError.message
+          : "Could not refresh subscription status.",
+      );
     }
   }
 
@@ -582,7 +802,7 @@ function App() {
 
   async function updateElection(
     election: Election,
-    action: "open" | "close" | "cancel" | "nominate",
+    action: "open" | "close" | "cancel" | "nominate" | "vote",
   ) {
     setBusy(true);
     setError("");
@@ -590,18 +810,27 @@ function App() {
       if (action === "open") await api.openElectionNominations(election.id);
       else if (action === "close") await api.closeElectionNominations(election.id);
       else if (action === "cancel") await api.cancelElection(election.id);
-      else {
+      else if (action === "vote") {
+        const candidateId = electionChoices[election.id];
+        if (!candidateId) {
+          setError("Choose a candidate before casting your ballot.");
+          return;
+        }
+        await api.castElectionBallot(election.id, candidateId);
+      } else {
         await api.nominateForElection(election.id, "");
       }
       await refreshOrganizationElections();
       setNotice(
-        action === "nominate"
-          ? "You are nominated."
-          : action === "open"
-            ? "Nominations are open."
-            : action === "close"
-              ? "Nominations are closed. Voting is not available."
-              : "Election cancelled.",
+        action === "vote"
+          ? "Your ballot has been recorded."
+          : action === "nominate"
+            ? "You are nominated."
+            : action === "open"
+              ? "Nominations are open."
+              : action === "close"
+                ? "Nominations are closed. Voting is now open to eligible members."
+                : "Election cancelled.",
       );
     } catch (requestError) {
       setError(
@@ -659,14 +888,39 @@ function App() {
   }
 
   async function handleVote(poll: Poll) {
-    if (!user) {
-      setRegistering(false);
-      setAuthOpen(true);
-      return;
-    }
     const optionId = choices[poll.id];
     if (!optionId) {
       setError("Choose an option before responding.");
+      return;
+    }
+    if (!user) {
+      setBusy(true);
+      setError("");
+      try {
+        const draft = await api.createPollGuestDraft(poll.id, optionId);
+        const intent: GuestResponseIntent = {
+          activity_type: "poll",
+          activity_id: poll.id,
+          token: draft.token,
+          expires_at: draft.expires_at,
+        };
+        localStorage.setItem(
+          GUEST_RESPONSE_INTENT_KEY,
+          JSON.stringify(intent),
+        );
+        setPendingGuestIntent(intent);
+        setRegistering(false);
+        setAuthOpen(true);
+        setNotice("Your poll answer is saved for 30 minutes, but is not submitted yet.");
+      } catch (draftError) {
+        setError(
+          draftError instanceof Error
+            ? draftError.message
+            : "Could not save your poll answer.",
+        );
+      } finally {
+        setBusy(false);
+      }
       return;
     }
     setBusy(true);
@@ -683,6 +937,25 @@ function App() {
     } finally {
       setBusy(false);
     }
+  }
+
+  function handleGuestDraftCreated(intent: GuestResponseIntent) {
+    localStorage.setItem(
+      GUEST_RESPONSE_INTENT_KEY,
+      JSON.stringify(intent),
+    );
+    setPendingGuestIntent(intent);
+    setRegistering(false);
+    setAuthOpen(true);
+  }
+
+  function forgetGuestDraftOnThisDevice() {
+    localStorage.removeItem(GUEST_RESPONSE_INTENT_KEY);
+    attemptedGuestIntent.current = null;
+    setPendingGuestIntent(null);
+    setNotice(
+      "This browser will no longer resume the draft. The server copy expires and is automatically deleted.",
+    );
   }
 
   async function toggleResults(pollId: number) {
@@ -735,6 +1008,9 @@ function App() {
   }
 
   const greetingName = user?.first_name || "there";
+  const canViewCheckout =
+    activeOrganization &&
+    ["owner", "admin"].includes(activeOrganization.role);
   const maxDailyResponses = organizationAnalytics
     ? Math.max(
         1,
@@ -929,6 +1205,14 @@ function App() {
               <span className="side-icon">☷</span>
               Surveys
             </button>
+            <button
+              className={view === "support" ? "side-link selected" : "side-link"}
+              onClick={() => setView("support")}
+              disabled={!user}
+            >
+              <span className="side-icon">?</span>
+              Support
+            </button>
           </div>
 
           <div className="sidebar-bottom">
@@ -951,6 +1235,8 @@ function App() {
                 <p className="eyebrow">
                   {view === "workspaces"
                     ? "A PLACE TO WORK TOGETHER"
+                    : view === "support"
+                      ? "WE’RE HERE TO HELP"
                     : view === "surveys" || view === "my-surveys"
                       ? "GO BEYOND THE QUICK QUESTION"
                       : "THE FLOOR IS YOURS"}
@@ -958,6 +1244,8 @@ function App() {
                 <h1>
                   {view === "workspaces"
                     ? "Your workspaces"
+                    : view === "support"
+                      ? "Support center"
                     : view === "surveys"
                       ? "Listen a little deeper."
                       : view === "my-surveys"
@@ -969,6 +1257,8 @@ function App() {
                 <p className="welcome-copy">
                   {view === "workspaces"
                     ? "Bring your team together around the questions that matter."
+                    : view === "support"
+                      ? "Submit a support case and follow updates in one place."
                     : view === "surveys" || view === "my-surveys"
                       ? "Create a questionnaire or share your perspective with thoughtful answers."
                     : view === "mine"
@@ -976,7 +1266,7 @@ function App() {
                       : "Explore a question. Share your point of view. See what people think."}
                 </p>
               </div>
-              {view === "surveys" || view === "my-surveys" ? null : view !== "workspaces" ? (
+              {view === "support" || view === "surveys" || view === "my-surveys" ? null : view !== "workspaces" ? (
                 <button className="button button-primary hero-button" onClick={openCreatePoll}>
                   <span aria-hidden="true">＋</span> Start a poll
                 </button>
@@ -988,6 +1278,7 @@ function App() {
                       setRegistering(true);
                       setAuthOpen(true);
                     } else {
+                      setOrganizationFormApplication(null);
                       setOrganizationFormOpen(true);
                     }
                   }}
@@ -1009,8 +1300,43 @@ function App() {
                 <button aria-label="Dismiss error" onClick={() => setError("")}>×</button>
               </div>
             )}
+            {pendingGuestIntent && (
+              <div className="notice guest-response-notice" role="status">
+                <span>
+                  Your {pendingGuestIntent.activity_type} draft is not submitted.
+                  It expires{" "}
+                  {new Date(pendingGuestIntent.expires_at).toLocaleTimeString()}.
+                  Final responses are linked to your account.
+                </span>
+                <button
+                  className="results-button"
+                  disabled={busy}
+                  onClick={() => {
+                    if (user?.email_verified && user.mfa_enrolled) {
+                      void completeGuestResponse(pendingGuestIntent);
+                    } else {
+                      setRegistering(false);
+                      setAuthOpen(true);
+                    }
+                  }}
+                >
+                  {user?.email_verified && user.mfa_enrolled
+                    ? "Retry submission"
+                    : "Sign in or create an account"}
+                </button>
+                <button
+                  className="results-button"
+                  disabled={busy}
+                  onClick={forgetGuestDraftOnThisDevice}
+                >
+                  Forget on this device
+                </button>
+              </div>
+            )}
 
-            {view === "workspaces" ? (
+            {view === "support" && user ? (
+              <SupportCenter organizations={organizations} user={user} />
+            ) : view === "workspaces" ? (
               <section className="workspace-grid" aria-label="Your workspaces">
                 {organizations.map((organization) => (
                   <article className="workspace-card" key={organization.id}>
@@ -1036,12 +1362,88 @@ function App() {
                       <div className="workspace-card-copy">
                         <h2>{application.name}</h2>
                         <p>{application.description || "Organization workspace request"}</p>
+                        <small>Application reference: {application.submission_reference}</small>
+                        {(application.organization_type || application.country) && (
+                          <small>
+                            {[application.organization_type, application.sector, application.country]
+                              .filter(Boolean)
+                              .join(" · ")}
+                          </small>
+                        )}
+                        {application.website && (
+                          <small>
+                            <a href={application.website} target="_blank" rel="noreferrer">
+                              {application.website}
+                            </a>
+                          </small>
+                        )}
+                        {application.public_contact_email && (
+                          <small>{application.public_contact_email}</small>
+                        )}
                       </div>
                       <div className="workspace-meta">
                         <span className={`role-pill ${application.status}`}>
-                          {application.status === "pending" ? "Pending review" : "Not approved"}
+                          {application.status === "pending"
+                            ? "Pending review"
+                            : application.status === "needs_info"
+                              ? "More information requested"
+                              : "Not approved"}
                         </span>
                         {application.review_reason && <span>{application.review_reason}</span>}
+                        {application.status === "needs_info" &&
+                          application.created_by === user?.id && (
+                            <button
+                              className="manage-members"
+                              onClick={() => {
+                                setOrganizationFormApplication(application);
+                                setOrganizationFormOpen(true);
+                              }}
+                            >
+                              Update and resubmit <span aria-hidden="true">→</span>
+                            </button>
+                          )}
+                        {application.can_review && application.status === "pending" && (
+                          <div className="organization-review">
+                            <label className="field-label" htmlFor={`review-${application.id}`}>
+                              Reviewer note (required)
+                            </label>
+                            <textarea
+                              id={`review-${application.id}`}
+                              rows={2}
+                              maxLength={2000}
+                              value={organizationReviewReasons[application.id] ?? ""}
+                              onChange={(event) =>
+                                setOrganizationReviewReasons((current) => ({
+                                  ...current,
+                                  [application.id]: event.target.value,
+                                }))
+                              }
+                            />
+                            <div className="organization-review-actions">
+                              <button
+                                className="results-button"
+                                disabled={busy}
+                                onClick={() => void reviewOrganization(application, "approved")}
+                              >
+                                Approve
+                              </button>
+                              <button
+                                className="results-button"
+                                disabled={busy}
+                                onClick={() => void reviewOrganization(application, "needs_info")}
+                              >
+                                Request information
+                              </button>
+                              <button
+                                className="results-button"
+                                disabled={busy}
+                                onClick={() => void reviewOrganization(application, "rejected")}
+                              >
+                                Reject
+                              </button>
+                            </div>
+                          </div>
+                        )}
                       </div>
                     </article>
                   ))}
@@ -1051,7 +1453,10 @@ function App() {
                     <h2>Your team’s next big idea starts here.</h2>
                     <p>Create a workspace to bring polls and people together.</p>
                     <button className="button button-primary" onClick={() => {
-                      if (user) setOrganizationFormOpen(true);
+                      if (user) {
+                        setOrganizationFormApplication(null);
+                        setOrganizationFormOpen(true);
+                      }
                       else {
                         setRegistering(true);
                         setAuthOpen(true);
@@ -1080,6 +1485,7 @@ function App() {
                   setRegistering(false);
                   setAuthOpen(true);
                 }}
+                onGuestDraftCreated={handleGuestDraftCreated}
                 onShowMySurveys={() => setView("my-surveys")}
                 onShowDiscover={() => setView("surveys")}
               />
@@ -1236,7 +1642,11 @@ function App() {
                               </button>
                             )}
                             {!isExpanded && !isClosed && (
-                              <span className="privacy-note">Account-linked response</span>
+                              <span className={user ? "privacy-note" : "privacy-note guest-privacy-note"}>
+                                {user
+                                  ? "Account-linked response"
+                                  : "Guest draft expires in 30 min. Sign in/create an account to submit; one response per account."}
+                              </span>
                             )}
                             <button
                               className="results-button"
@@ -1473,13 +1883,88 @@ function App() {
       )}
 
       {organizationFormOpen && (
-        <Modal onClose={() => setOrganizationFormOpen(false)} title="Bring your people together." eyebrow="NEW WORKSPACE">
-          <p className="modal-copy">A shared home for the questions your team is asking.</p>
+        <Modal
+          onClose={() => {
+            setOrganizationFormOpen(false);
+            setOrganizationFormApplication(null);
+          }}
+          title={organizationFormApplication ? "Update your workspace request." : "Bring your people together."}
+          eyebrow={organizationFormApplication ? "RESUBMIT APPLICATION" : "NEW WORKSPACE"}
+        >
+          <p className="modal-copy">
+            {organizationFormApplication
+              ? `Add the requested details and resubmit reference ${organizationFormApplication.submission_reference}.`
+              : "Tell us a little about your organization. Requests are reviewed before a workspace is activated."}
+          </p>
           <form className="form-stack" onSubmit={(event) => void handleCreateOrganization(event)}>
-            <Field label="Workspace name"><input name="name" placeholder="e.g. Northstar Collective" maxLength={120} required /></Field>
-            <Field label="What’s it for? (optional)"><textarea name="description" placeholder="A little about your team" rows={3} /></Field>
+            <Field label="Workspace name">
+              <input
+                name="name"
+                placeholder="e.g. Northstar Collective"
+                maxLength={120}
+                defaultValue={organizationFormApplication?.name ?? ""}
+                required
+              />
+            </Field>
+            <Field label="Organization type">
+              <input
+                name="organization_type"
+                placeholder="e.g. association, school, company"
+                maxLength={80}
+                defaultValue={organizationFormApplication?.organization_type ?? ""}
+                required
+              />
+            </Field>
+            <Field label="Sector (optional)">
+              <input
+                name="sector"
+                placeholder="e.g. education, community"
+                maxLength={80}
+                defaultValue={organizationFormApplication?.sector ?? ""}
+              />
+            </Field>
+            <Field label="Country">
+              <input
+                name="country"
+                autoComplete="country-name"
+                maxLength={80}
+                defaultValue={organizationFormApplication?.country ?? ""}
+                required
+              />
+            </Field>
+            <Field label="Organization website (optional)">
+              <input
+                name="website"
+                type="url"
+                placeholder="https://example.org"
+                maxLength={200}
+                defaultValue={organizationFormApplication?.website ?? ""}
+              />
+            </Field>
+            <Field label="Organization contact email">
+              <input
+                name="public_contact_email"
+                type="email"
+                autoComplete="email"
+                defaultValue={organizationFormApplication?.public_contact_email ?? ""}
+                required
+              />
+            </Field>
+            <Field label="What’s it for? (optional)">
+              <textarea
+                name="description"
+                placeholder="A little about your organization"
+                rows={3}
+                defaultValue={organizationFormApplication?.description ?? ""}
+              />
+            </Field>
             <button className="button button-primary form-submit" type="submit" disabled={busy}>
-              {busy ? "Creating…" : "Create workspace"} <span aria-hidden="true">↗</span>
+              {busy
+                ? "Submitting…"
+                : organizationFormApplication
+                  ? "Resubmit request"
+                  : "Submit for review"}{" "}
+              <span aria-hidden="true">↗</span>
             </button>
           </form>
         </Modal>
@@ -1515,7 +2000,118 @@ function App() {
               ) : (
                 <p>No subscription plan is assigned to this workspace.</p>
               )}
-              <small>Plans are configured by the Voxera administrator. Checkout and payment processing are not enabled.</small>
+              <small>Plans are configured by the Voxera administrator.</small>
+              {canViewCheckout && subscriptionPlans.length > 0 && (
+                <>
+                  <h4>Available plans</h4>
+                  <div className="subscription-plans">
+                    {subscriptionPlans.map((plan) => {
+                      const alreadySubscribed =
+                        organizationSubscription?.subscription?.plan_code ===
+                        plan.code;
+                      const pendingIntent = paymentIntents.find(
+                        (i) => i.plan === plan.id && i.status === "pending",
+                      );
+                      return (
+                        <div
+                          key={plan.id}
+                          className={`subscription-plan-card ${
+                            alreadySubscribed ? "active" : ""
+                          } ${pendingIntent ? "pending" : ""}`}
+                        >
+                          <div>
+                            <strong>{plan.name}</strong>
+                            <span>
+                              {plan.monthly_price_minor === null
+                                ? "Price not set"
+                                : `${plan.currency} ${(
+                                    plan.monthly_price_minor / 100
+                                  ).toFixed(2)} / month`}
+                            </span>
+                          </div>
+                          {alreadySubscribed ? (
+                            <span className="plan-badge">Current plan</span>
+                          ) : pendingIntent ? (
+                            <span className="plan-badge">Checkout pending</span>
+                          ) : (
+                            <button
+                              className="button button-primary"
+                              onClick={() =>
+                                createSubscriptionCheckout(plan.id)
+                              }
+                              disabled={checkoutLoading}
+                            >
+                              Select plan
+                            </button>
+                          )}
+                          {plan.max_members && (
+                            <div>
+                              <span>Members</span>
+                              <strong>{plan.max_members}</strong>
+                            </div>
+                          )}
+                          {plan.max_active_polls && (
+                            <div>
+                              <span>Active polls</span>
+                              <strong>{plan.max_active_polls}</strong>
+                            </div>
+                          )}
+                          {plan.max_active_surveys && (
+                            <div>
+                              <span>Active surveys</span>
+                              <strong>{plan.max_active_surveys}</strong>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </>
+              )}
+              {canViewCheckout && paymentIntents.length > 0 && (
+                <>
+                  <h4>Recent payment intents</h4>
+                  <div className="payment-intent-list">
+                    {paymentIntents.slice(0, 5).map((intent) => (
+                      <div
+                        key={intent.id}
+                        className={`payment-intent-row status-${intent.status}`}
+                      >
+                        <div>
+                          <strong>{intent.plan_name}</strong>
+                          <span>{intent.amount_display}</span>
+                        </div>
+                        <span className={`status-badge ${intent.status}`}>
+                          {intent.status}
+                        </span>
+                        {intent.status === "pending" && (
+                          <button
+                            className="button button-secondary"
+                            onClick={() =>
+                              cancelSubscriptionPaymentIntent(intent.id)
+                            }
+                            disabled={checkoutLoading}
+                          >
+                            Cancel
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                  <button
+                    className="button button-secondary"
+                    onClick={refreshSubscriptionStatus}
+                    disabled={checkoutLoading}
+                  >
+                    Refresh status
+                  </button>
+                </>
+              )}
+              {checkoutIntent && checkoutIntent.status === "completed" && (
+                <div className="notice success">
+                  Payment completed! Your subscription is now active.
+                </div>
+              )}
             </section>
           )}
           {organizationAnalytics && (
@@ -1622,12 +2218,15 @@ function App() {
           <section className="workspace-elections">
             <h3>Organization elections</h3>
             <p className="election-disclaimer">
-              Low-stakes setup only. Ballot casting and anonymous voting are not implemented.
+              Low-stakes setup only. Each eligible member may cast one ballot after nominations close.
             </p>
             {organizationElections.map((election) => {
               const isManager = ["owner", "admin"].includes(activeOrganization.role);
               const alreadyCandidate = election.candidates.some(
                 (candidate) => candidate.user === user?.id,
+              );
+              const votedCandidate = election.candidates.find(
+                (candidate) => candidate.id === election.voted_candidate_id,
               );
               return (
                 <article className="election-item" key={election.id}>
@@ -1637,7 +2236,7 @@ function App() {
                       {election.status === "nominations"
                         ? "Nominations open"
                         : election.status === "ready"
-                          ? "Nominations closed"
+                          ? "Voting open"
                           : election.status}
                     </span>
                   </div>
@@ -1651,6 +2250,39 @@ function App() {
                       {candidate.statement && <span>{candidate.statement}</span>}
                     </div>
                   ))}
+                  {election.status === "ready" && user && election.has_voted && votedCandidate && (
+                    <small>You voted for {votedCandidate.name}.</small>
+                  )}
+                  {election.status === "ready" && user && election.can_vote && (
+                    <fieldset className="option-list" disabled={busy}>
+                      <legend className="visually-hidden">Choose a candidate</legend>
+                      {election.candidates.map((candidate) => (
+                        <label
+                          className={
+                            electionChoices[election.id] === candidate.id
+                              ? "option-row chosen"
+                              : "option-row"
+                          }
+                          key={candidate.id}
+                        >
+                          <input
+                            type="radio"
+                            name={`election-${election.id}`}
+                            value={candidate.id}
+                            checked={electionChoices[election.id] === candidate.id}
+                            onChange={() =>
+                              setElectionChoices((current) => ({
+                                ...current,
+                                [election.id]: candidate.id,
+                              }))
+                            }
+                          />
+                          <span className="radio-mark" />
+                          <span>{candidate.name}</span>
+                        </label>
+                      ))}
+                    </fieldset>
+                  )}
                   <div className="election-actions">
                     {isManager && election.status === "draft" && (
                       <button
@@ -1679,6 +2311,15 @@ function App() {
                         onClick={() => void updateElection(election, "close")}
                       >
                         Close nominations
+                      </button>
+                    )}
+                    {election.status === "ready" && user && election.can_vote && (
+                      <button
+                        className="button button-primary vote-button"
+                        disabled={busy || !electionChoices[election.id]}
+                        onClick={() => void updateElection(election, "vote")}
+                      >
+                        Submit ballot
                       </button>
                     )}
                     {isManager &&

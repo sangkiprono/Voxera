@@ -1,6 +1,6 @@
 from rest_framework import serializers
 
-from .models import OrganizationSubscription
+from .models import OrganizationSubscription, PaymentIntent, SubscriptionPlan
 
 
 class OrganizationSubscriptionStatusSerializer(serializers.Serializer):
@@ -69,3 +69,64 @@ class OrganizationSubscriptionSerializer(serializers.ModelSerializer):
 
     def get_active_survey_count(self, subscription):
         return subscription.organization.surveys.filter(status="active").count()
+
+
+class SubscriptionPlanSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = SubscriptionPlan
+        fields = (
+            "id",
+            "code",
+            "name",
+            "monthly_price_minor",
+            "currency",
+            "max_members",
+            "max_active_polls",
+            "max_active_surveys",
+            "is_active",
+        )
+        read_only_fields = fields
+
+
+class CreateCheckoutSerializer(serializers.Serializer):
+    plan_id = serializers.IntegerField()
+
+    def validate_plan_id(self, value):
+        try:
+            plan = SubscriptionPlan.objects.get(pk=value, is_active=True)
+        except SubscriptionPlan.DoesNotExist:
+            raise serializers.ValidationError("Plan not found or not active.")
+        if plan.monthly_price_minor is None:
+            raise serializers.ValidationError("This plan does not have a price set.")
+        return value
+
+
+class PaymentIntentSerializer(serializers.ModelSerializer):
+    plan_name = serializers.CharField(source="plan.name", read_only=True)
+    plan_code = serializers.CharField(source="plan.code", read_only=True)
+    amount_display = serializers.SerializerMethodField()
+
+    class Meta:
+        model = PaymentIntent
+        fields = (
+            "id",
+            "plan",
+            "plan_name",
+            "plan_code",
+            "amount_minor",
+            "currency",
+            "amount_display",
+            "status",
+            "provider_reference",
+            "created_at",
+            "updated_at",
+            "completed_at",
+        )
+        read_only_fields = fields
+
+    def get_amount_display(self, obj):
+        if obj.amount_minor is None:
+            return None
+        units = obj.amount_minor // 100
+        minor = obj.amount_minor % 100
+        return f"{obj.currency} {units}.{minor:02d}"
